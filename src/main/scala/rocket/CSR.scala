@@ -268,7 +268,7 @@ class CSRFileIO(implicit p: Parameters) extends CoreBundle
   val retire = Input(UInt(log2Up(1+retireWidth).W))
   val cause = Input(UInt(xLen.W))
   val pc = Input(UInt(vaddrBitsExtended.W))
-  val tval = Input(UInt(vaddrBitsExtended.W))
+  val tval = Input(UInt(freechips.rocketchip.cacheflex.CacheFlexTval.bits(xLen, vaddrBitsExtended).W)) // CacheFlex (TASK-8): XLEN wide in CF profiles
   val htval = Input(UInt(((maxSVAddrBits + 1) min xLen).W))
   val gva = Input(Bool())
   val time = Output(UInt(xLen.W))
@@ -358,11 +358,11 @@ class VType(implicit p: Parameters) extends CoreBundle {
 
 class CSRFile(
   perfEventSets: EventSets = new EventSets(Seq()),
-  customCSRs: Seq[CustomCSR] = Nil)(implicit p: Parameters)
+  customCSRs: Seq[CustomCSR] = Nil, extCSRs: Seq[ExtCSR] = Nil)(implicit p: Parameters) // CacheFlex (TASK-8): extCSRs, see end of file
     extends CoreModule()(p)
     with HasCoreParameters {
   val io = IO(new CSRFileIO {
-    val customCSRs = Output(Vec(CSRFile.this.customCSRs.size, new CustomCSRIO))
+    val customCSRs = Output(Vec(CSRFile.this.customCSRs.size, new CustomCSRIO)); val extCSRs = Option.when(CSRFile.this.extCSRs.nonEmpty)(Vec(CSRFile.this.extCSRs.size, new ExtCSRIO)) // CacheFlex (TASK-8)
   })
 
   val reset_mstatus = WireDefault(0.U.asTypeOf(new MStatus()))
@@ -474,7 +474,7 @@ class CSRFile(
   val reg_mip = Reg(new MIP)
   val reg_mepc = Reg(UInt(vaddrBitsExtended.W))
   val reg_mcause = RegInit(0.U(xLen.W))
-  val reg_mtval = Reg(UInt(vaddrBitsExtended.W))
+  val reg_mtval = Reg(UInt(freechips.rocketchip.cacheflex.CacheFlexTval.bits(xLen, vaddrBitsExtended).W)) // CacheFlex (TASK-8): XLEN wide in CF profiles
   val reg_mtval2 = Reg(UInt(((maxSVAddrBits + 1) min xLen).W))
   val reg_mscratch = Reg(Bits(xLen.W))
   val mtvecWidth = paddrBits min xLen
@@ -534,7 +534,7 @@ class CSRFile(
 
   val reg_sepc = Reg(UInt(vaddrBitsExtended.W))
   val reg_scause = Reg(Bits(xLen.W))
-  val reg_stval = Reg(UInt(vaddrBitsExtended.W))
+  val reg_stval = Reg(UInt(freechips.rocketchip.cacheflex.CacheFlexTval.bits(xLen, vaddrBitsExtended).W)) // CacheFlex (TASK-8): XLEN wide in CF profiles
   val reg_sscratch = Reg(Bits(xLen.W))
   val reg_stvec = Reg(UInt((if (usingHypervisor) vaddrBitsExtended else vaddrBits).W))
   val reg_satp = Reg(new PTBR)
@@ -753,7 +753,7 @@ class CSRFile(
     read_mapping += csr.id -> reg
     reg
   }
-
+  require(extCSRs.map(_.id).distinct.size == extCSRs.size); for ((csr, i) <- extCSRs.zipWithIndex) { require(!read_mapping.contains(csr.id)); read_mapping += csr.id -> io.extCSRs.get(i).rdata } // CacheFlex (TASK-8): reads return the owner's rdata
   if (usingHypervisor) {
     read_mapping += CSRs.mtinst -> 0.U
     read_mapping += CSRs.mtval2 -> reg_mtval2
@@ -865,7 +865,7 @@ class CSRFile(
       decodeFast(debug_csrs.keys.toList) && !reg_debug ||
       decodeFast(vector_csrs.keys.toList) && io_dec.vector_illegal ||
       io_dec.fp_csr && io_dec.fp_illegal
-    io_dec.write_illegal := addr(11,10).andR
+    io_dec.write_illegal := addr(11,10).andR; for (id <- extCSRs.filter(_.readOnly).map(_.id)) { when (addr === id.U) { io_dec.write_illegal := true.B } } // CacheFlex (TASK-8): RO ext CSRs sit in the R/W encoding space
     io_dec.write_flush := {
       val addr_m = addr | (PRV.M.U << CSR.modeLSB)
       !(addr_m >= CSRs.mscratch.U && addr_m <= CSRs.mtval.U)
@@ -995,7 +995,7 @@ class CSRFile(
       reg_vsstatus.spp := reg_mstatus.prv
       reg_vsepc := epc
       reg_vscause := Mux(cause(xLen-1), Cat(cause(xLen-1, 2), 1.U(2.W)), cause)
-      reg_vstval := tval
+      reg_vstval := (if (freechips.rocketchip.cacheflex.CacheFlexTval.wide(xLen, vaddrBitsExtended)) Mux(insn_break, epc.sextTo(xLen), io.tval) else tval) // CacheFlex (TASK-8): XLEN-wide tval in CF
       reg_vsstatus.spie := reg_vsstatus.sie
       reg_vsstatus.sie := false.B
       new_prv := PRV.S.U
@@ -1006,7 +1006,7 @@ class CSRFile(
       reg_hstatus.spv := reg_mstatus.v
       reg_sepc := epc
       reg_scause := cause
-      reg_stval := tval
+      reg_stval := (if (freechips.rocketchip.cacheflex.CacheFlexTval.wide(xLen, vaddrBitsExtended)) Mux(insn_break, epc.sextTo(xLen), io.tval) else tval) // CacheFlex (TASK-8): XLEN-wide tval in CF
       reg_htval := io.htval
       reg_mstatus.spie := reg_mstatus.sie
       reg_mstatus.spp := reg_mstatus.prv
@@ -1018,7 +1018,7 @@ class CSRFile(
       reg_mstatus.gva := io.gva
       reg_mepc := epc
       reg_mcause := cause
-      reg_mtval := tval
+      reg_mtval := (if (freechips.rocketchip.cacheflex.CacheFlexTval.wide(xLen, vaddrBitsExtended)) Mux(insn_break, epc.sextTo(xLen), io.tval) else tval) // CacheFlex (TASK-8): XLEN-wide tval in CF
       reg_mtval2 := io.htval
       reg_mstatus.mpie := reg_mstatus.mie
       reg_mstatus.mpp := trimPrivilege(reg_mstatus.prv)
@@ -1102,7 +1102,7 @@ class CSRFile(
     io.wdata := wdata
     io.value := reg
   }
-
+  for (eio <- io.extCSRs.toSeq.flatten) { eio.wen := false.B; eio.wdata := wdata } // CacheFlex (TASK-8): ext CSR write strobes (set in the csr_wen block)
   io.rw.rdata := Mux1H(for ((k, v) <- read_mapping) yield decoded_addr(k) -> v)
 
   // cover access to register
@@ -1428,7 +1428,7 @@ class CSRFile(
         reg := (wdata & mask) | (reg & ~mask)
         io.wen := true.B
       }
-    }
+    }; for ((csr, i) <- extCSRs.zipWithIndex if !csr.readOnly) { when (decoded_addr(csr.id)) { io.extCSRs.get(i).wen := true.B } } // CacheFlex (TASK-8)
     if (usingVector) {
       when (decoded_addr(CSRs.vstart)) { set_vs_dirty := true.B; reg_vstart.get := wdata }
       when (decoded_addr(CSRs.vxrm))   { set_vs_dirty := true.B; reg_vxrm.get := wdata }
@@ -1531,7 +1531,7 @@ class CSRFile(
     t.priv := Cat(reg_debug, reg_mstatus.prv)
     t.cause := cause
     t.interrupt := cause(xLen-1)
-    t.tval := io.tval
+    t.tval := (if (freechips.rocketchip.cacheflex.CacheFlexTval.wide(xLen, vaddrBitsExtended)) io.tval(t.tval.getWidth - 1, 0) else io.tval) // CacheFlex (TASK-8)
   }
 
   def chooseInterrupt(masksIn: Seq[UInt]): (Bool, UInt) = {
@@ -1574,3 +1574,17 @@ class CSRFile(
   def formFS(fs: UInt) = if (coreParams.haveFSDirty) fs else Fill(2, fs.orR)
   def formVS(vs: UInt) = if (usingVector) vs else 0.U
 }
+
+// CacheFlex (TASK-8): hardware-backed custom CSRs ("extCSRs", tile/CustomCSRs.scala ExtCSR/ExtCSRIO).
+//   * CSRFile(perfEventSets, customCSRs, extCSRs): each ExtCSR(id, readOnly) is added to read_mapping
+//     with io.extCSRs.get(i).rdata as its value, so it decodes, exists and reads like any other CSR.
+//   * Privilege: the normal csr_addr_legal check (prv >= CSR.mode(addr), i.e. addr(9,8)), so e.g.
+//     0x5C0..0x5FF are S-level and U-mode access raises illegal-instruction.
+//   * readOnly entries: any write (csrrw/csrrwi, csrrs/csrrc/csrrsi/csrrci with rs1/uimm != 0) is
+//     flagged by io.decode.write_illegal -> illegal-instruction (the cores only consult write_illegal
+//     for writing forms).
+//   * read-write entries: io.extCSRs.get(i).wen pulses for one cycle on a CSR-instruction write, with
+//     the post-read-modify-write value in wdata; the owner applies its own field masks / WARL rules.
+//   * With extCSRs = Nil nothing is elaborated (no port, no logic). The edits above are kept on
+//     existing lines on purpose, so that every source locator, and hence the FIRRTL of configs that
+//     do not use the hook (e.g. SmallBobcat*), stays byte-identical.

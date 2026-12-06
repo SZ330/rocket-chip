@@ -48,3 +48,19 @@ class CustomCSRs(implicit p: Parameters) extends CoreBundle {
   protected def getOrElse[T](csr: Option[CustomCSR], f: CustomCSRIO => T, alt: T): T =
     csr.map(c => getByIdOrElse(c.id, f, alt)).getOrElse(alt)
 }
+
+// CacheFlex (TASK-8): hardware-backed ("external") custom CSRs, opt-in via the CSRFile `extCSRs`
+// constructor parameter (rocket/CSR.scala). Unlike CustomCSR the CSRFile holds no state for them:
+// reads return `rdata`, driven by the owning block, and a successful CSR-instruction write to a
+// read-write entry pulses `wen` with the post-read-modify-write value in `wdata` (the owner applies
+// its own field masks / WARL rules). Any CSR write to a readOnly entry raises illegal-instruction
+// (CSRDecodeIO.write_illegal). Privilege comes from the address encoding (CSR.mode), as for every CSR.
+// (Appended at the end of the file so no existing source locator moves.)
+case class ExtCSR(id: Int, readOnly: Boolean)
+
+/** CSRFile-side view; the owning block uses Flipped(new ExtCSRIO). */
+class ExtCSRIO(implicit p: Parameters) extends CoreBundle {
+  val rdata = Input(UInt(xLen.W))   // current value, from the owning block
+  val wen = Output(Bool())          // a CSR instruction wrote this CSR (never for readOnly entries)
+  val wdata = Output(UInt(xLen.W))  // post-RMW write value, valid with wen
+}
