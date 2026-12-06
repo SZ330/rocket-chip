@@ -43,6 +43,9 @@ object SpmKind {
   val WB        = 6.U(width.W)
   val TAG       = 7.U(width.W)
   val DEALLOC   = 8.U(width.W)
+  // CacheFlex (TASK-8): read-only PRESERVE pre-check pass (spill target validity, ISA_ABI §2):
+  // streams the logical offset of every live owned slot of wayMask; no L2 effect.
+  val DL_CHK    = 9.U(width.W)
 }
 
 object SpmStatus {
@@ -76,6 +79,11 @@ class SpmResp(val c: CacheFlexParams) extends Bundle {
   val untagged = Bool()
   val errAddr  = UInt(c.paddrBits.W)
   val last     = Bool()
+  // CacheFlex (TASK-8): DL_CHK stream. live = this beat carries the logical SPM offset `off`
+  // (pre-dealloc WAY_MAP) of one live (x == 1) slot owned by req.owner; the stream ends with one
+  // beat live = 0, last = 1.
+  val live     = Bool()
+  val off      = UInt(log2Ceil(c.nWays * c.nSets * c.slotBytes).W)
 }
 
 /** Core is the master. */
@@ -111,4 +119,15 @@ object CacheFlexTval {
     if (p(CacheFlexKey).isDefined) xLen else vaddrBitsExtended
   def wide(xLen: Int, vaddrBitsExtended: Int)(implicit p: Parameters): Boolean =
     bits(xLen, vaddrBitsExtended) != vaddrBitsExtended
+}
+
+/** CacheFlex (TASK-8): medeleg bits that CF profiles add to rocket's delegable_exceptions
+  * (ISA_ABI_SPEC.md §4: medeleg bit CAUSE_SPM_FAULT_MEDELEG_BIT is writable in CF, reads 0 in BL).
+  * Empty everywhere else, so BL / SmallBobcat* elaborate identically. */
+object CacheFlexDeleg {
+  def causes(implicit p: Parameters): Seq[Int] =
+    if (p(CacheFlexKey).isDefined) {
+      require(CacheFlexConsts.CAUSE_SPM_FAULT_MEDELEG_BIT == CacheFlexConsts.CAUSE_SPM_FAULT)
+      Seq(CacheFlexConsts.CAUSE_SPM_FAULT_MEDELEG_BIT)
+    } else Nil
 }

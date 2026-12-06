@@ -421,7 +421,7 @@ class CSRFile(
     Causes.fetch_guest_page_fault,
     Causes.load_guest_page_fault,
     Causes.virtual_instruction,
-    Causes.store_guest_page_fault).map(1 << _).sum.U
+    Causes.store_guest_page_fault).++(freechips.rocketchip.cacheflex.CacheFlexDeleg.causes).map(1 << _).sum.U // CacheFlex (TASK-8): + medeleg bit 24 (spm_fault) in CF profiles only
 
   val hs_delegable_exceptions = Seq(
     Causes.misaligned_fetch,
