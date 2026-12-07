@@ -1213,7 +1213,7 @@ class CSRFile(
     if (mtvecWritable)
       when (decoded_addr(CSRs.mtvec))  { reg_mtvec := wdata }
     when (decoded_addr(CSRs.mcause))   { reg_mcause := wdata & ((BigInt(1) << (xLen-1)) + (BigInt(1) << whichInterrupt.getWidth) - 1).U }
-    when (decoded_addr(CSRs.mtval))    { reg_mtval := wdata }
+    when (decoded_addr(CSRs.mtval))    { reg_mtval := freechips.rocketchip.cacheflex.CacheFlexTval.csrWrite(wdata, xLen, vaddrBitsExtended) } // CacheFlex (TASK-8): BL-legal value
 
     if (usingNMI) {
       val new_mnstatus = wdata.asTypeOf(new MNStatus())
@@ -1294,7 +1294,7 @@ class CSRFile(
       when (decoded_addr(CSRs.sepc))     { reg_sepc := formEPC(wdata) }
       when (decoded_addr(CSRs.stvec))    { reg_stvec := wdata }
       when (decoded_addr(CSRs.scause))   { reg_scause := wdata & scause_mask }
-      when (decoded_addr(CSRs.stval))    { reg_stval := wdata }
+      when (decoded_addr(CSRs.stval))    { reg_stval := freechips.rocketchip.cacheflex.CacheFlexTval.csrWrite(wdata, xLen, vaddrBitsExtended) } // CacheFlex (TASK-8): BL-legal value
       when (decoded_addr(CSRs.mideleg))  { reg_mideleg := wdata }
       when (decoded_addr(CSRs.medeleg))  { reg_medeleg := wdata }
       when (decoded_addr(CSRs.scounteren)) { reg_scounteren := wdata }

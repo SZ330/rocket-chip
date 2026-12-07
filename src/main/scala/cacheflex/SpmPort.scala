@@ -119,6 +119,14 @@ object CacheFlexTval {
     if (p(CacheFlexKey).isDefined) xLen else vaddrBitsExtended
   def wide(xLen: Int, vaddrBitsExtended: Int)(implicit p: Parameters): Boolean =
     bits(xLen, vaddrBitsExtended) != vaddrBitsExtended
+  /** Value stored by a CSR-instruction write of `wdata` to mtval/stval/vstval. In CF profiles the register
+    * is XLEN wide only so that cause-24 trap values survive (ISA_ABI_SPEC.md §4); software writes keep the
+    * BL-legal value (low vaddrBitsExtended bits, sign-extended exactly like the BL read `sextTo(xLen)`), so
+    * scalar CSR behaviour is identical to BL (MICROARCH_HW_SPEC.md HW-001..005). Identity in BL. */
+  def csrWrite(wdata: UInt, xLen: Int, vaddrBitsExtended: Int)(implicit p: Parameters): UInt =
+    if (wide(xLen, vaddrBitsExtended))
+      Cat(Fill(xLen - vaddrBitsExtended, wdata(vaddrBitsExtended - 1)), wdata(vaddrBitsExtended - 1, 0))
+    else wdata
 }
 
 /** CacheFlex (TASK-8): medeleg bits that CF profiles add to rocket's delegable_exceptions
