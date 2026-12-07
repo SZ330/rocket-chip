@@ -19,7 +19,10 @@ case class CacheFlexParams(
   nCpStage: Int = 1,
   // CacheFlex (TASK-8): test-only MMIO sideband injector in the L2 control space. Only the
   // test config U50CacheFlexVLEN128DebugConfig sets it; named BL/CF profiles never do (IC-004).
-  debugInjector: Boolean = false
+  debugInjector: Boolean = false,
+  // CacheFlex (TASK-22): simulation-only first-touch conversion monitor (CF_CONV lines on stderr,
+  // results/phase2/rtl_cf/CHANGES.md). Only the test config U50CacheFlexVLEN128DebugConfig sets it.
+  convTrace: Boolean = false
 ) {
   val slotBytes: Int = CacheFlexConsts.SLOT_BYTES
   val setBits: Int = log2Ceil(nSets)
@@ -93,6 +96,9 @@ class SpmL2Port(val c: CacheFlexParams) extends Bundle {
   val wayMap    = Output(UInt(c.nWays.W))    // spm_ctl.WAY_MAP level (SPM-mode way mask)
   val convClean = Input(Bool())              // PREPARE without writeback performed (pulse)
   val convDirty = Input(Bool())              // PREPARE with coherent dirty writeback performed (pulse)
+  // CacheFlex (TASK-22): one pulse per set completed by a DEALLOC / DL_CHK sweep (forward progress of a
+  // long spm_deallocate; holds off the core's sim-only no-commit watchdog while it is pending)
+  val progress  = Input(Bool())
 }
 
 /** SPM event-counter CSR block only (common base of BL and CF named profiles). */
@@ -109,6 +115,12 @@ class WithCacheFlex(nCpStage: Int = 1) extends org.chipsalliance.cde.config.Conf
   * Never part of a named profile: an MMIO path to SPM slots would violate IC-004. */
 class WithCacheFlexDebugInjector extends org.chipsalliance.cde.config.Config((site, here, up) => {
   case CacheFlexKey => up(CacheFlexKey, site).map(_.copy(debugInjector = true))
+})
+
+/** CacheFlex (TASK-22): TEST-ONLY. Adds the simulation-only first-touch conversion monitor (one CF_CONV
+  * line per PREPARE performed, kind observed on the outer C channel). Never part of a named profile. */
+class WithCacheFlexConvTrace extends org.chipsalliance.cde.config.Config((site, here, up) => {
+  case CacheFlexKey => up(CacheFlexKey, site).map(_.copy(convTrace = true))
 })
 
 /** CacheFlex (TASK-8, core worker): CSRFile tval / mtval / stval width. XLEN in CF profiles, so a
