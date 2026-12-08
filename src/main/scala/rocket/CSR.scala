@@ -239,6 +239,17 @@ class CSRDecodeIO(implicit p: Parameters) extends CoreBundle {
   val virtual_system_illegal = Output(Bool())
 }
 
+// CacheFlex: S-mode CSR block 0x5C0..0x5CB lives outside the CSRFile (in BOOM's CacheFlex unit).
+// Enabled by the CacheFlex config fragments; numbers come from contracts/interface_registry.json.
+case object CacheFlexCSRsKey extends org.chipsalliance.cde.config.Field[Boolean](false)
+
+class CacheFlexCSRIO(implicit p: Parameters) extends CoreBundle {
+  val rdata = Input(Vec(_root_.cacheflex.CacheFlexParams.CSR_COUNT, UInt(xLen.W)))
+  val wen   = Output(Bool())                         // pulses when a RW CacheFlex CSR is written
+  val waddr = Output(UInt(CSR.ADDRSZ.W))
+  val wdata = Output(UInt(xLen.W))
+}
+
 class CSRFileIO(implicit p: Parameters) extends CoreBundle
     with HasCoreParameters {
   val ungated_clock = Input(Clock())
@@ -298,6 +309,8 @@ class CSRFileIO(implicit p: Parameters) extends CoreBundle
     val set_vstart = Flipped(Valid(vstart))
     val set_vxsat = Input(Bool())
   })
+
+  val cacheflex = p(CacheFlexCSRsKey).option(new CacheFlexCSRIO)
 }
 
 class VConfig(implicit p: Parameters) extends CoreBundle {
@@ -421,7 +434,8 @@ class CSRFile(
     Causes.fetch_guest_page_fault,
     Causes.load_guest_page_fault,
     Causes.virtual_instruction,
-    Causes.store_guest_page_fault).map(1 << _).sum.U
+    Causes.store_guest_page_fault).map(1 << _).sum.U |
+    (if (p(CacheFlexCSRsKey)) (BigInt(1) << _root_.cacheflex.CacheFlexParams.SPM_FAULT_CAUSE).U else 0.U)
 
   val hs_delegable_exceptions = Seq(
     Causes.misaligned_fetch,
@@ -745,6 +759,14 @@ class CSRFile(
       read_mapping += (CSRs.pmpaddr0 + i) -> pmp.readAddr
   }
 
+  // CacheFlex CSRs (values supplied by the core's CacheFlex unit)
+  val cacheflex_csrs = LinkedHashMap[Int,Bits]()
+  io.cacheflex.foreach { cf =>
+    for (i <- 0 until _root_.cacheflex.CacheFlexParams.CSR_COUNT)
+      cacheflex_csrs += (_root_.cacheflex.CacheFlexParams.CSR_FIRST + i) -> cf.rdata(i)
+  }
+  read_mapping ++= cacheflex_csrs
+
   // implementation-defined CSRs
   val reg_custom = customCSRs.map { csr =>
     require(csr.mask >= 0 && csr.mask.bitLength <= xLen)
@@ -865,7 +887,9 @@ class CSRFile(
       decodeFast(debug_csrs.keys.toList) && !reg_debug ||
       decodeFast(vector_csrs.keys.toList) && io_dec.vector_illegal ||
       io_dec.fp_csr && io_dec.fp_illegal
-    io_dec.write_illegal := addr(11,10).andR
+    io_dec.write_illegal := addr(11,10).andR ||
+      (if (p(CacheFlexCSRsKey)) addr >= _root_.cacheflex.CacheFlexParams.CSR_RO_FIRST.U &&
+        addr < (_root_.cacheflex.CacheFlexParams.CSR_FIRST + _root_.cacheflex.CacheFlexParams.CSR_COUNT).U else false.B)
     io_dec.write_flush := {
       val addr_m = addr | (PRV.M.U << CSR.modeLSB)
       !(addr_m >= CSRs.mscratch.U && addr_m <= CSRs.mtval.U)
@@ -1149,6 +1173,12 @@ class CSRFile(
   }
 
   val csr_wen = io.rw.cmd.isOneOf(CSR.S, CSR.C, CSR.W)
+  io.cacheflex.foreach { cf =>
+    cf.wen   := csr_wen && (if (cacheflex_csrs.isEmpty) false.B else cacheflex_csrs.keys.map(k => decoded_addr(k)).reduce(_||_)) &&
+                io.rw.addr < _root_.cacheflex.CacheFlexParams.CSR_RO_FIRST.U
+    cf.waddr := io.rw.addr
+    cf.wdata := wdata
+  }
   io.csrw_counter := Mux(coreParams.haveBasicCounters.B && csr_wen && (io.rw.addr.inRange(CSRs.mcycle.U, (CSRs.mcycle + CSR.nCtr).U) || io.rw.addr.inRange(CSRs.mcycleh.U, (CSRs.mcycleh + CSR.nCtr).U)), UIntToOH(io.rw.addr(log2Ceil(CSR.nCtr+nPerfCounters)-1, 0)), 0.U)
   when (csr_wen) {
     val scause_mask = ((BigInt(1) << (xLen-1)) + 31).U /* only implement 5 LSBs and MSB */
