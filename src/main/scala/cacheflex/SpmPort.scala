@@ -1,43 +1,41 @@
-// CacheFlex (TASK-8, Phase 2 Stage A): shared core <-> L2 SPM sideband types.
+// CacheFlex: shared core <-> L2 SPM sideband types (specs/MICROARCH_RTL_SPEC.md §2.4).
 // Lives in rocket-chip because both generators/boom and generators/sifive-cache depend on it.
-// Registry constants come only from cacheflex.contracts.CacheFlexConsts (contracts/generated).
-// Protocol: results/phase2/rtl_cf/SIDEBAND.md (L2-001 v1.5.0 §5.1/§5.2).
+// Registry constants come only from the generated object cacheflex.CacheFlexParams
+// (<repo>/hw/generated/CacheFlexParams.scala, compiled into the rocketchip sbt project).
+// Ported from the VLEN=128 Stage-A implementation (TASK-8/TASK-22 of the earlier CacheFlex project).
 
 package freechips.rocketchip.cacheflex
 
 import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.{Field, Parameters}
-import cacheflex.contracts.CacheFlexConsts
+import _root_.cacheflex.{CacheFlexParams => P}
 
-/** CF fragment parameters. Present only in U50CacheFlex* configs (WithCacheFlex). */
-case class CacheFlexParams(
-  nWays: Int = CacheFlexConsts.L2_WAYS,
-  nSets: Int = CacheFlexConsts.L2_SETS,
-  ownerBits: Int = CacheFlexConsts.SPM_CTL_OWNER_ID_WIDTH,
+/** CF fragment parameters. Present only in CacheFlexVLEN* configs (WithCacheFlex / WithCacheFlexL2). */
+case class CacheFlexHwParams(
+  nWays: Int = P.L2_WAYS,
+  nSets: Int = P.L2_SETS,
+  ownerBits: Int = P.SPM_CTL_OWNER_ID_WIDTH,
   paddrBits: Int = 32,
   nCpStage: Int = 1,
-  // CacheFlex (TASK-8): test-only MMIO sideband injector in the L2 control space. Only the
-  // test config U50CacheFlexVLEN128DebugConfig sets it; named BL/CF profiles never do (IC-004).
-  debugInjector: Boolean = false,
-  // CacheFlex (TASK-22): simulation-only first-touch conversion monitor (CF_CONV lines on stderr,
-  // results/phase2/rtl_cf/CHANGES.md). Only the test config U50CacheFlexVLEN128DebugConfig sets it.
+  // Simulation-only first-touch conversion monitor (CF_CONV lines on stderr). Off in every named
+  // config; enable with WithCacheFlexConvTrace for debugging.
   convTrace: Boolean = false
 ) {
-  val slotBytes: Int = CacheFlexConsts.SLOT_BYTES
+  val slotBytes: Int = P.L2_SLOT_BYTES
   val setBits: Int = log2Ceil(nSets)
   val wayBits: Int = log2Ceil(nWays)
 }
 
 /** None in BL and in the supplied SmallBobcat* configs: nothing CacheFlex-specific is elaborated. */
-case object CacheFlexKey extends Field[Option[CacheFlexParams]](None)
+case object CacheFlexKey extends Field[Option[CacheFlexHwParams]](None)
 
-/** SPM event-counter CSR block (ISA_ABI_SPEC.md §4): common base of every named profile (BL and CF). */
+/** SPM event-counter CSR block (ISA_ABI_SPEC.md §3). Set together with CacheFlexKey by WithCacheFlex. */
 case object SpmCountersKey extends Field[Boolean](false)
 
 object SpmKind {
   val width = 4
-  val CHK       = 0.U(width.W)
+  // 0 is unused (was an OWNER pre-check; ISA_ABI_SPEC.md has no owner fault)
   val LD        = 1.U(width.W)
   val ST        = 2.U(width.W)
   val CP_FETCH  = 3.U(width.W)
@@ -54,11 +52,11 @@ object SpmKind {
 object SpmStatus {
   val width = 2
   val OK          = 0.U(width.W)
-  val OWNER_FAULT = 1.U(width.W)
+  // 1 is unused (was OWNER_FAULT)
   val BUS_ERROR   = 2.U(width.W)
 }
 
-class SpmReq(val c: CacheFlexParams) extends Bundle {
+class SpmReq(val c: CacheFlexHwParams) extends Bundle {
   val kind     = UInt(SpmKind.width.W)
   val set      = UInt(c.setBits.W)        // physical set of this slot beat
   val way      = UInt(c.wayBits.W)        // physical way
@@ -75,7 +73,7 @@ class SpmReq(val c: CacheFlexParams) extends Bundle {
   val preserve = Bool()                   // DEALLOC: spill live slots
 }
 
-class SpmResp(val c: CacheFlexParams) extends Bundle {
+class SpmResp(val c: CacheFlexHwParams) extends Bundle {
   val kind     = UInt(SpmKind.width.W)
   val status   = UInt(SpmStatus.width.W)
   val data     = UInt((c.slotBytes * 8).W)
@@ -90,31 +88,29 @@ class SpmResp(val c: CacheFlexParams) extends Bundle {
 }
 
 /** Core is the master. */
-class SpmL2Port(val c: CacheFlexParams) extends Bundle {
+class SpmL2Port(val c: CacheFlexHwParams) extends Bundle {
   val req       = Decoupled(new SpmReq(c))
   val resp      = Flipped(Decoupled(new SpmResp(c)))
   val wayMap    = Output(UInt(c.nWays.W))    // spm_ctl.WAY_MAP level (SPM-mode way mask)
   val convClean = Input(Bool())              // PREPARE without writeback performed (pulse)
   val convDirty = Input(Bool())              // PREPARE with coherent dirty writeback performed (pulse)
-  // CacheFlex (TASK-22): one pulse per set completed by a DEALLOC / DL_CHK sweep (forward progress of a
-  // long spm_deallocate; holds off the core's sim-only no-commit watchdog while it is pending)
+  // One pulse per set AND per slot completed by a DEALLOC / DL_CHK sweep (forward progress of a long
+  // spm_deallocate; holds off the core's sim-only no-commit watchdog while it is pending)
   val progress  = Input(Bool())
+  // One pulse per live owned X slot written to spm_backing_ptr + logical_off by a DEALLOC(preserve)
+  // sweep (spm_cnt_dealloc_spills, ISA_ABI_SPEC.md §2 / §3).
+  val spill     = Input(Bool())
 }
 
-/** SPM event-counter CSR block only (common base of BL and CF named profiles). */
+/** SPM event-counter CSR block only. */
 class WithSpmCounters extends org.chipsalliance.cde.config.Config((site, here, up) => {
   case SpmCountersKey => true
 })
 
-/** The CacheFlex fragment: the only difference between U50CacheFlexVLEN* and its BL partner. */
+/** The core + L2 CacheFlex fragment (SPM unit, CSRs/counters, L2 engine). Used by WithCacheFlexL2. */
 class WithCacheFlex(nCpStage: Int = 1) extends org.chipsalliance.cde.config.Config((site, here, up) => {
-  case CacheFlexKey => Some(CacheFlexParams(nCpStage = nCpStage))
-})
-
-/** CacheFlex (TASK-8): TEST-ONLY. Adds the L2 MMIO sideband injector (L2 ctl space 0x800..0x9ff).
-  * Never part of a named profile: an MMIO path to SPM slots would violate IC-004. */
-class WithCacheFlexDebugInjector extends org.chipsalliance.cde.config.Config((site, here, up) => {
-  case CacheFlexKey => up(CacheFlexKey, site).map(_.copy(debugInjector = true))
+  case CacheFlexKey => Some(CacheFlexHwParams(nCpStage = nCpStage))
+  case SpmCountersKey => true
 })
 
 /** CacheFlex (TASK-22): TEST-ONLY. Adds the simulation-only first-touch conversion monitor (one CF_CONV
@@ -147,7 +143,7 @@ object CacheFlexTval {
 object CacheFlexDeleg {
   def causes(implicit p: Parameters): Seq[Int] =
     if (p(CacheFlexKey).isDefined) {
-      require(CacheFlexConsts.CAUSE_SPM_FAULT_MEDELEG_BIT == CacheFlexConsts.CAUSE_SPM_FAULT)
-      Seq(CacheFlexConsts.CAUSE_SPM_FAULT_MEDELEG_BIT)
+      require(P.SPM_FAULT_MEDELEG_BIT == P.SPM_FAULT_CAUSE)
+      Seq(P.SPM_FAULT_MEDELEG_BIT)
     } else Nil
 }
