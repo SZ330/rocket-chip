@@ -298,6 +298,9 @@ class CSRFileIO(implicit p: Parameters) extends CoreBundle
     val set_vstart = Flipped(Valid(vstart))
     val set_vxsat = Input(Bool())
   })
+
+  // CacheFlex CSRs (0x5C0..0x5CB), present only when CacheFlexKey is set
+  val cacheflex = p(freechips.rocketchip.cacheflex.CacheFlexKey).map(_ => new freechips.rocketchip.cacheflex.CacheFlexCsrIO)
 }
 
 class VConfig(implicit p: Parameters) extends CoreBundle {
@@ -421,7 +424,9 @@ class CSRFile(
     Causes.fetch_guest_page_fault,
     Causes.load_guest_page_fault,
     Causes.virtual_instruction,
-    Causes.store_guest_page_fault).map(1 << _).sum.U
+    Causes.store_guest_page_fault).map(1 << _).sum.U |
+    (if (p(freechips.rocketchip.cacheflex.CacheFlexKey).isDefined)
+       (BigInt(1) << freechips.rocketchip.cacheflex.CacheFlexParams.SPM_FAULT_CAUSE).U else 0.U)
 
   val hs_delegable_exceptions = Seq(
     Causes.misaligned_fetch,
@@ -474,7 +479,9 @@ class CSRFile(
   val reg_mip = Reg(new MIP)
   val reg_mepc = Reg(UInt(vaddrBitsExtended.W))
   val reg_mcause = RegInit(0.U(xLen.W))
-  val reg_mtval = Reg(UInt(vaddrBitsExtended.W))
+  // CacheFlex: spm_fault reports a full-XLEN tval
+  val tvalBits = if (p(freechips.rocketchip.cacheflex.CacheFlexKey).isDefined) xLen else vaddrBitsExtended
+  val reg_mtval = Reg(UInt(tvalBits.W))
   val reg_mtval2 = Reg(UInt(((maxSVAddrBits + 1) min xLen).W))
   val reg_mscratch = Reg(Bits(xLen.W))
   val mtvecWidth = paddrBits min xLen
@@ -534,7 +541,7 @@ class CSRFile(
 
   val reg_sepc = Reg(UInt(vaddrBitsExtended.W))
   val reg_scause = Reg(Bits(xLen.W))
-  val reg_stval = Reg(UInt(vaddrBitsExtended.W))
+  val reg_stval = Reg(UInt(tvalBits.W))
   val reg_sscratch = Reg(Bits(xLen.W))
   val reg_stvec = Reg(UInt((if (usingHypervisor) vaddrBitsExtended else vaddrBits).W))
   val reg_satp = Reg(new PTBR)
@@ -754,6 +761,71 @@ class CSRFile(
     reg
   }
 
+  // ---------------- CacheFlex CSRs ----------------
+  val cf = io.cacheflex.map { cfio =>
+    import freechips.rocketchip.cacheflex.{CacheFlexParams => CP, CacheFlexFields => CF}
+    val ctl     = RegInit(0.U(64.W))
+    val base    = RegInit(0.U(64.W))
+    val bound   = RegInit(0.U(64.W))
+    val backing = RegInit(0.U(64.W))
+    val cnts    = Seq.fill(7)(RegInit(0.U(64.W))) // ld st cp wb conv_clean conv_dirty spills
+    val status = Cat(
+      CP.L2_MAX_SPM_WAYS.U(4.W),             // [43:40]
+      CP.SPM_ISA_VERSION.U(8.W),             // [39:32]
+      cfio.pending,                          // [31:24]
+      CF.waymap(ctl),                        // [23:16]
+      0.U(4.W), CP.L2_WAYS.U(4.W),           // [15:8]
+      cfio.vlenb(7, 0))                      // [7:0]
+    read_mapping += CP.CSR_SPM_CTL         -> ctl
+    read_mapping += CP.CSR_SPM_BASE        -> base
+    read_mapping += CP.CSR_SPM_BOUND       -> bound
+    read_mapping += CP.CSR_SPM_BACKING_PTR -> backing
+    read_mapping += CP.CSR_SPM_STATUS      -> status
+    for ((c, i) <- cnts.zipWithIndex) read_mapping += (CP.CSR_SPM_CNT_LD + i) -> c
+    cfio.ctl := ctl
+    cfio.base := base
+    cfio.bound := bound
+    cfio.backing := backing
+    (ctl, base, bound, backing, cnts)
+  }
+
+  /** WARL write of spm_ctl: EN/OWNER_ID/DEFAULT_POLICY/FAULT/FAULT_CODE writable; WAY_MAP set-only and kept legal. */
+  def cfCtlWarl(old: UInt, w: UInt): UInt = {
+    import freechips.rocketchip.cacheflex.{CacheFlexParams => CP, CacheFlexFields => CF}
+    val wmOld = CF.waymap(old)
+    val wmNew = wmOld | CF.waymap(w)
+    val wm = Mux(CF.legalMap(wmNew), wmNew, wmOld)
+    val writable = CF.maskOf(CP.CTL_EN) | CF.maskOf(CP.CTL_OWNER_ID) | CF.maskOf(CP.CTL_DEFAULT_POLICY) |
+                   CF.maskOf(CP.CTL_FAULT) | CF.maskOf(CP.CTL_FAULT_CODE)
+    (w & writable.U(64.W)) | (wm.pad(64) << CP.CTL_WAY_MAP._1)
+  }
+  def cfWrite(sel: UInt, data: UInt): Unit = cf.foreach { case (ctl, base, bound, backing, _) =>
+    import freechips.rocketchip.cacheflex.{CacheFlexParams => CP}
+    val aligned = data & ~((CP.L2_LINE_BYTES - 1).U(64.W))
+    when (sel === CP.CFG_CTL.U)     { ctl := cfCtlWarl(ctl, data) }
+    when (sel === CP.CFG_BASE.U)    { base := aligned }
+    when (sel === CP.CFG_BOUND.U)   { bound := aligned }
+    when (sel === CP.CFG_BACKING.U) { backing := aligned }
+  }
+  for (cfio <- io.cacheflex; (ctl, _, _, _, cnts) <- cf) {
+    import freechips.rocketchip.cacheflex.{CacheFlexParams => CP, CacheFlexFields => CF}
+    val ev = cfio.events
+    val incs = Seq(ev.ld, ev.st, ev.cp, ev.wb, ev.conv_clean, ev.conv_dirty, ev.spill)
+    for ((c, inc) <- cnts zip incs) when (inc) { c := c + 1.U }
+    when (cfio.cfg_write.valid) { cfWrite(cfio.cfg_write.bits.sel, cfio.cfg_write.bits.data) }
+    val ctl1 = WireDefault(ctl)
+    when (cfio.set_waymap.valid) {
+      val m = ~(CF.maskOf(CP.CTL_WAY_MAP).U(64.W))
+      ctl1 := (ctl & m) | (cfio.set_waymap.bits.pad(64) << CP.CTL_WAY_MAP._1)
+    }
+    when (cfio.set_fault.valid) {
+      val m = ~((CF.maskOf(CP.CTL_FAULT) | CF.maskOf(CP.CTL_FAULT_CODE)).U(64.W))
+      ctl := (ctl1 & m) | (1.U(64.W) << CP.CTL_FAULT._1) | (cfio.set_fault.bits.pad(64) << CP.CTL_FAULT_CODE._1)
+    } .elsewhen (cfio.set_waymap.valid) {
+      ctl := ctl1
+    }
+  }
+
   if (usingHypervisor) {
     read_mapping += CSRs.mtinst -> 0.U
     read_mapping += CSRs.mtval2 -> reg_mtval2
@@ -865,7 +937,11 @@ class CSRFile(
       decodeFast(debug_csrs.keys.toList) && !reg_debug ||
       decodeFast(vector_csrs.keys.toList) && io_dec.vector_illegal ||
       io_dec.fp_csr && io_dec.fp_illegal
-    io_dec.write_illegal := addr(11,10).andR
+    io_dec.write_illegal := addr(11,10).andR ||
+      (if (io.cacheflex.isDefined) {
+        import freechips.rocketchip.cacheflex.{CacheFlexParams => CP}
+        addr >= CP.CSR_FIRST_RO.U && addr <= CP.CSR_LAST.U
+      } else false.B)
     io_dec.write_flush := {
       val addr_m = addr | (PRV.M.U << CSR.modeLSB)
       !(addr_m >= CSRs.mscratch.U && addr_m <= CSRs.mtval.U)
@@ -967,7 +1043,9 @@ class CSRFile(
   assert(!reg_singleStepped || io.retire === 0.U)
 
   val epc = formEPC(io.pc)
-  val tval = Mux(insn_break, epc, io.tval)
+  val tval = Mux(insn_break, epc,
+    io.cacheflex.map(c => Mux(cause === freechips.rocketchip.cacheflex.CacheFlexParams.SPM_FAULT_CAUSE.U, c.xcpt_tval, io.tval.pad(tvalBits)))
+      .getOrElse(io.tval))
 
   when (exception) {
     when (trapToDebug) {
@@ -1421,6 +1499,13 @@ class CSRFile(
       when (decoded_addr(CSRs.pmpaddr0 + i) && !pmp.addrLocked(next)) {
         pmp.addr := wdata
       }
+    }
+    for ((ctl, base, bound, backing, _) <- cf) {
+      import freechips.rocketchip.cacheflex.{CacheFlexParams => CP}
+      when (decoded_addr(CP.CSR_SPM_CTL))         { cfWrite(CP.CFG_CTL.U, wdata) }
+      when (decoded_addr(CP.CSR_SPM_BASE))        { cfWrite(CP.CFG_BASE.U, wdata) }
+      when (decoded_addr(CP.CSR_SPM_BOUND))       { cfWrite(CP.CFG_BOUND.U, wdata) }
+      when (decoded_addr(CP.CSR_SPM_BACKING_PTR)) { cfWrite(CP.CFG_BACKING.U, wdata) }
     }
     for ((io, csr, reg) <- (io.customCSRs, customCSRs, reg_custom).zipped) {
       val mask = csr.mask.U(xLen.W)
