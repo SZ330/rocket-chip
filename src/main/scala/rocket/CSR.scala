@@ -356,13 +356,27 @@ class VType(implicit p: Parameters) extends CoreBundle {
   }
 }
 
+// CSRs whose value is owned by logic outside the CSRFile (e.g. CacheFlex). The CSRFile decodes them
+// (privilege from the address), returns io.extCSRs(i).value on reads and pulses wen/wdata on writes.
+// Writes to a readOnly one are illegal instructions.
+case class ExtCSR(id: Int, readOnly: Boolean)
+
+class ExtCSRIO(implicit p: Parameters) extends CoreBundle {
+  val value = Input(UInt(xLen.W))
+  val wen   = Output(Bool())
+  val wdata = Output(UInt(xLen.W))
+}
+
 class CSRFile(
   perfEventSets: EventSets = new EventSets(Seq()),
-  customCSRs: Seq[CustomCSR] = Nil)(implicit p: Parameters)
+  customCSRs: Seq[CustomCSR] = Nil,
+  extCSRs: Seq[ExtCSR] = Nil,
+  extDelegableCauses: Seq[Int] = Nil)(implicit p: Parameters)
     extends CoreModule()(p)
     with HasCoreParameters {
   val io = IO(new CSRFileIO {
     val customCSRs = Output(Vec(CSRFile.this.customCSRs.size, new CustomCSRIO))
+    val extCSRs = Vec(CSRFile.this.extCSRs.size, new ExtCSRIO)
   })
 
   val reset_mstatus = WireDefault(0.U.asTypeOf(new MStatus()))
@@ -421,7 +435,7 @@ class CSRFile(
     Causes.fetch_guest_page_fault,
     Causes.load_guest_page_fault,
     Causes.virtual_instruction,
-    Causes.store_guest_page_fault).map(1 << _).sum.U
+    Causes.store_guest_page_fault).map(1 << _).sum.U | extDelegableCauses.map(c => BigInt(1) << c).sum.U
 
   val hs_delegable_exceptions = Seq(
     Causes.misaligned_fetch,
@@ -745,6 +759,12 @@ class CSRFile(
       read_mapping += (CSRs.pmpaddr0 + i) -> pmp.readAddr
   }
 
+  // externally-owned CSRs
+  for ((c, i) <- extCSRs.zipWithIndex) {
+    require(!read_mapping.contains(c.id), s"ext CSR ${c.id} collides")
+    read_mapping += c.id -> io.extCSRs(i).value
+  }
+
   // implementation-defined CSRs
   val reg_custom = customCSRs.map { csr =>
     require(csr.mask >= 0 && csr.mask.bitLength <= xLen)
@@ -865,7 +885,8 @@ class CSRFile(
       decodeFast(debug_csrs.keys.toList) && !reg_debug ||
       decodeFast(vector_csrs.keys.toList) && io_dec.vector_illegal ||
       io_dec.fp_csr && io_dec.fp_illegal
-    io_dec.write_illegal := addr(11,10).andR
+    io_dec.write_illegal := addr(11,10).andR ||
+      extCSRs.filter(_.readOnly).map(c => addr === c.id.U).foldLeft(false.B)(_ || _)
     io_dec.write_flush := {
       val addr_m = addr | (PRV.M.U << CSR.modeLSB)
       !(addr_m >= CSRs.mscratch.U && addr_m <= CSRs.mtval.U)
@@ -1096,6 +1117,11 @@ class CSRFile(
   io.csr_stall := reg_wfi || io.status.cease
   io.status.cease := RegEnable(true.B, false.B, insn_cease)
   io.status.wfi := reg_wfi
+
+  for ((c, i) <- extCSRs.zipWithIndex) {
+    io.extCSRs(i).wen   := io.rw.cmd.isOneOf(CSR.S, CSR.C, CSR.W) && decoded_addr(c.id)
+    io.extCSRs(i).wdata := wdata
+  }
 
   for ((io, reg) <- io.customCSRs zip reg_custom) {
     io.wen := false.B
