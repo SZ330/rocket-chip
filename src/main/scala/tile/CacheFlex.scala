@@ -66,6 +66,8 @@ class CacheFlexL2Resp(val cfg: CacheFlexConfig) extends Bundle {
   val conv   = UInt(CacheFlexConv.width.W)
   val spills = UInt((cfg.setBits + cfg.wayBits + 1).W) // SWEEP: slots spilled
   val error  = Bool()                     // outer bus error on a bridge / spill access
+  val backingInvalid = Bool()             // SWEEP (preserve): a spill target fails the PMA check;
+                                          // nothing was changed
 }
 
 /** Driven by the tile (core side); the L2 sees it flipped. One command in flight at a time. */
