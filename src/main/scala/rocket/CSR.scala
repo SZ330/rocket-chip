@@ -358,12 +358,18 @@ class VType(implicit p: Parameters) extends CoreBundle {
 
 class CSRFile(
   perfEventSets: EventSets = new EventSets(Seq()),
-  customCSRs: Seq[CustomCSR] = Nil)(implicit p: Parameters)
+  customCSRs: Seq[CustomCSR] = Nil,
+  externalCSRs: Seq[ExternalCSR] = Nil,      // CSRs whose state lives outside the CSR file
+  extraDelegableExceptions: Seq[Int] = Nil,  // additional writable medeleg bits
+  xLenTval: Boolean = false)(implicit p: Parameters) // full-XLEN mtval/stval (fullTval input)
     extends CoreModule()(p)
     with HasCoreParameters {
   val io = IO(new CSRFileIO {
     val customCSRs = Output(Vec(CSRFile.this.customCSRs.size, new CustomCSRIO))
+    val externalCSRs = Vec(CSRFile.this.externalCSRs.size, new ExternalCSRIO)
+    val fullTval = if (xLenTval) Some(Input(Valid(UInt(xLen.W)))) else None // overrides tval when valid
   })
+  val tvalWidth = if (xLenTval) xLen else vaddrBitsExtended
 
   val reset_mstatus = WireDefault(0.U.asTypeOf(new MStatus()))
   reset_mstatus.mpp := PRV.M.U
@@ -421,7 +427,7 @@ class CSRFile(
     Causes.fetch_guest_page_fault,
     Causes.load_guest_page_fault,
     Causes.virtual_instruction,
-    Causes.store_guest_page_fault).map(1 << _).sum.U
+    Causes.store_guest_page_fault).map(1 << _).sum.U | extraDelegableExceptions.map(BigInt(1) << _).sum.U
 
   val hs_delegable_exceptions = Seq(
     Causes.misaligned_fetch,
@@ -474,7 +480,7 @@ class CSRFile(
   val reg_mip = Reg(new MIP)
   val reg_mepc = Reg(UInt(vaddrBitsExtended.W))
   val reg_mcause = RegInit(0.U(xLen.W))
-  val reg_mtval = Reg(UInt(vaddrBitsExtended.W))
+  val reg_mtval = Reg(UInt(tvalWidth.W))
   val reg_mtval2 = Reg(UInt(((maxSVAddrBits + 1) min xLen).W))
   val reg_mscratch = Reg(Bits(xLen.W))
   val mtvecWidth = paddrBits min xLen
@@ -534,7 +540,7 @@ class CSRFile(
 
   val reg_sepc = Reg(UInt(vaddrBitsExtended.W))
   val reg_scause = Reg(Bits(xLen.W))
-  val reg_stval = Reg(UInt(vaddrBitsExtended.W))
+  val reg_stval = Reg(UInt(tvalWidth.W))
   val reg_sscratch = Reg(Bits(xLen.W))
   val reg_stvec = Reg(UInt((if (usingHypervisor) vaddrBitsExtended else vaddrBits).W))
   val reg_satp = Reg(new PTBR)
@@ -753,6 +759,11 @@ class CSRFile(
     read_mapping += csr.id -> reg
     reg
   }
+  for ((csr, i) <- externalCSRs.zipWithIndex) {
+    require(!read_mapping.contains(csr.id))
+    read_mapping += csr.id -> io.externalCSRs(i).rdata
+  }
+  val externalReadOnly = externalCSRs.filter(_.readOnly).map(_.id)
 
   if (usingHypervisor) {
     read_mapping += CSRs.mtinst -> 0.U
@@ -865,7 +876,7 @@ class CSRFile(
       decodeFast(debug_csrs.keys.toList) && !reg_debug ||
       decodeFast(vector_csrs.keys.toList) && io_dec.vector_illegal ||
       io_dec.fp_csr && io_dec.fp_illegal
-    io_dec.write_illegal := addr(11,10).andR
+    io_dec.write_illegal := addr(11,10).andR || (if (externalReadOnly.isEmpty) false.B else decodeFast(externalReadOnly.toList))
     io_dec.write_flush := {
       val addr_m = addr | (PRV.M.U << CSR.modeLSB)
       !(addr_m >= CSRs.mscratch.U && addr_m <= CSRs.mtval.U)
@@ -967,7 +978,9 @@ class CSRFile(
   assert(!reg_singleStepped || io.retire === 0.U)
 
   val epc = formEPC(io.pc)
-  val tval = Mux(insn_break, epc, io.tval)
+  val tval =
+    if (xLenTval) Mux(insn_break, epc.sextTo(xLen), Mux(io.fullTval.get.valid, io.fullTval.get.bits, io.tval.sextTo(xLen)))
+    else Mux(insn_break, epc, io.tval)
 
   when (exception) {
     when (trapToDebug) {
@@ -1101,6 +1114,10 @@ class CSRFile(
     io.wen := false.B
     io.wdata := wdata
     io.value := reg
+  }
+  for (io <- io.externalCSRs) {
+    io.wen := false.B
+    io.wdata := wdata
   }
 
   io.rw.rdata := Mux1H(for ((k, v) <- read_mapping) yield decoded_addr(k) -> v)
@@ -1428,6 +1445,9 @@ class CSRFile(
         reg := (wdata & mask) | (reg & ~mask)
         io.wen := true.B
       }
+    }
+    for ((io, csr) <- io.externalCSRs zip externalCSRs) {
+      if (!csr.readOnly) when (decoded_addr(csr.id)) { io.wen := true.B }
     }
     if (usingVector) {
       when (decoded_addr(CSRs.vstart)) { set_vs_dirty := true.B; reg_vstart.get := wdata }

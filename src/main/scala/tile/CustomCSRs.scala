@@ -18,6 +18,16 @@ class CustomCSRIO(implicit p: Parameters) extends CoreBundle {
   val value = UInt(xLen.W)
 }
 
+/** A CSR whose state lives outside the CSR file: the CSR file reads `rdata` and reports writes
+  * (`wen` with the new value in `wdata`). Writes to a read-only one raise illegal-instruction. */
+case class ExternalCSR(id: Int, readOnly: Boolean)
+
+class ExternalCSRIO(implicit p: Parameters) extends CoreBundle {
+  val rdata = Input(UInt(xLen.W))
+  val wen   = Output(Bool())
+  val wdata = Output(UInt(xLen.W))
+}
+
 class CustomCSRs(implicit p: Parameters) extends CoreBundle {
   // Not all cores have these CSRs, but those that do should follow the same
   // numbering conventions.  So we list them here but default them to None.
