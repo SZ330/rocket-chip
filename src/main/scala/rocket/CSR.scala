@@ -356,13 +356,25 @@ class VType(implicit p: Parameters) extends CoreBundle {
   }
 }
 
+/** CacheFlex CSR window: `count` CSRs starting at `base`; addresses >= firstRO are read-only (writes trap).
+  * Values live in the CacheFlex unit (BOOM); this file only decodes/permission-checks them. */
+case class CacheFlexCSRParams(base: Int, count: Int, firstRO: Int, spmFaultCause: Int)
+
 class CSRFile(
   perfEventSets: EventSets = new EventSets(Seq()),
-  customCSRs: Seq[CustomCSR] = Nil)(implicit p: Parameters)
+  customCSRs: Seq[CustomCSR] = Nil,
+  cacheflexCSRs: Option[CacheFlexCSRParams] = None)(implicit p: Parameters)
     extends CoreModule()(p)
     with HasCoreParameters {
   val io = IO(new CSRFileIO {
     val customCSRs = Output(Vec(CSRFile.this.customCSRs.size, new CustomCSRIO))
+    val cacheflex = CSRFile.this.cacheflexCSRs.map { c => new Bundle {
+      val rdata = Input(Vec(c.count, UInt(xLen.W)))
+      val wen   = Output(Bool())
+      val waddr = Output(UInt(log2Ceil(c.count).W))
+      val wdata = Output(UInt(xLen.W))
+      val tval  = Input(UInt(xLen.W))   // full-XLEN mtval/stval for spm_fault
+    }}
   })
 
   val reset_mstatus = WireDefault(0.U.asTypeOf(new MStatus()))
@@ -421,7 +433,7 @@ class CSRFile(
     Causes.fetch_guest_page_fault,
     Causes.load_guest_page_fault,
     Causes.virtual_instruction,
-    Causes.store_guest_page_fault).map(1 << _).sum.U
+    Causes.store_guest_page_fault).map(1 << _).sum.U | cacheflexCSRs.map(c => (BigInt(1) << c.spmFaultCause).U).getOrElse(0.U)
 
   val hs_delegable_exceptions = Seq(
     Causes.misaligned_fetch,
@@ -474,7 +486,7 @@ class CSRFile(
   val reg_mip = Reg(new MIP)
   val reg_mepc = Reg(UInt(vaddrBitsExtended.W))
   val reg_mcause = RegInit(0.U(xLen.W))
-  val reg_mtval = Reg(UInt(vaddrBitsExtended.W))
+  val reg_mtval = Reg(UInt((if (cacheflexCSRs.isDefined) xLen else vaddrBitsExtended).W))
   val reg_mtval2 = Reg(UInt(((maxSVAddrBits + 1) min xLen).W))
   val reg_mscratch = Reg(Bits(xLen.W))
   val mtvecWidth = paddrBits min xLen
@@ -534,7 +546,7 @@ class CSRFile(
 
   val reg_sepc = Reg(UInt(vaddrBitsExtended.W))
   val reg_scause = Reg(Bits(xLen.W))
-  val reg_stval = Reg(UInt(vaddrBitsExtended.W))
+  val reg_stval = Reg(UInt((if (cacheflexCSRs.isDefined) xLen else vaddrBitsExtended).W))
   val reg_sscratch = Reg(Bits(xLen.W))
   val reg_stvec = Reg(UInt((if (usingHypervisor) vaddrBitsExtended else vaddrBits).W))
   val reg_satp = Reg(new PTBR)
@@ -754,6 +766,13 @@ class CSRFile(
     reg
   }
 
+  cacheflexCSRs.foreach { c =>
+    for (i <- 0 until c.count) {
+      require(!read_mapping.contains(c.base + i), s"CacheFlex CSR 0x${(c.base + i).toHexString} clashes")
+      read_mapping += (c.base + i) -> io.cacheflex.get.rdata(i)
+    }
+  }
+
   if (usingHypervisor) {
     read_mapping += CSRs.mtinst -> 0.U
     read_mapping += CSRs.mtval2 -> reg_mtval2
@@ -865,7 +884,8 @@ class CSRFile(
       decodeFast(debug_csrs.keys.toList) && !reg_debug ||
       decodeFast(vector_csrs.keys.toList) && io_dec.vector_illegal ||
       io_dec.fp_csr && io_dec.fp_illegal
-    io_dec.write_illegal := addr(11,10).andR
+    io_dec.write_illegal := addr(11,10).andR ||
+      cacheflexCSRs.map(c => addr >= c.firstRO.U && addr < (c.base + c.count).U).getOrElse(false.B)
     io_dec.write_flush := {
       val addr_m = addr | (PRV.M.U << CSR.modeLSB)
       !(addr_m >= CSRs.mscratch.U && addr_m <= CSRs.mtval.U)
@@ -967,7 +987,11 @@ class CSRFile(
   assert(!reg_singleStepped || io.retire === 0.U)
 
   val epc = formEPC(io.pc)
-  val tval = Mux(insn_break, epc, io.tval)
+  // CacheFlex widens mtval/stval to XLEN (spm_fault reports a full-XLEN operand); all other tvals keep the usual
+  // sign extension of the vaddrBitsExtended value
+  private def sx(x: UInt): UInt = x.asSInt.pad(xLen).asUInt
+  val tval = io.cacheflex.map(c => Mux(insn_break, sx(epc),
+               Mux(cause === cacheflexCSRs.get.spmFaultCause.U, c.tval, sx(io.tval)))).getOrElse(Mux(insn_break, epc, io.tval))
 
   when (exception) {
     when (trapToDebug) {
@@ -1097,6 +1121,11 @@ class CSRFile(
   io.status.cease := RegEnable(true.B, false.B, insn_cease)
   io.status.wfi := reg_wfi
 
+  io.cacheflex.foreach { cf =>
+    cf.wen := false.B
+    cf.waddr := 0.U
+    cf.wdata := wdata
+  }
   for ((io, reg) <- io.customCSRs zip reg_custom) {
     io.wen := false.B
     io.wdata := wdata
@@ -1420,6 +1449,14 @@ class CSRFile(
       }
       when (decoded_addr(CSRs.pmpaddr0 + i) && !pmp.addrLocked(next)) {
         pmp.addr := wdata
+      }
+    }
+    cacheflexCSRs.foreach { c =>
+      for (i <- 0 until c.count) {
+        when (decoded_addr(c.base + i)) {
+          io.cacheflex.get.wen := true.B
+          io.cacheflex.get.waddr := i.U
+        }
       }
     }
     for ((io, csr, reg) <- (io.customCSRs, customCSRs, reg_custom).zipped) {
